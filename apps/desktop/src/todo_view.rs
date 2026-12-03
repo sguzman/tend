@@ -218,6 +218,8 @@ pub struct TodoView {
     /// The add field's date picker on its Duration tab: the start and end being picked.
     add_range: Option<crate::due_picker::DueDraft>,
     add_date_row: Option<u8>,
+    /// Unconfirmed custom repeat choices; cancel or dismiss leaves the previous rule intact.
+    add_custom_repeat: Option<fern_core::Recurrence>,
     /// The section whose "…" menu is open.
     section_menu: Option<Id>,
     /// The overdue group's "Postpone" menu is open.
@@ -395,6 +397,7 @@ impl TodoView {
             add_date_month: None,
             add_range: None,
             add_date_row: None,
+            add_custom_repeat: None,
             list_activity: None,
             filters: Vec::new(),
             preferences: Default::default(),
@@ -1168,6 +1171,8 @@ impl TodoView {
             self.input.update(cx, |input, cx| input.clear(window, cx));
             self.quick_add_due = None;
             self.add_draft = AddDraft::default();
+            self.add_custom_repeat = None;
+            self.add_date_row = None;
             self.reload(cx);
         }
     }
@@ -1204,6 +1209,8 @@ impl TodoView {
             .icon_size(IconSize::Small)
             .icon_color(if picked { Color::Accent } else { Color::Muted })
             .on_click(cx.listener(|this, _, _, cx| {
+                this.add_custom_repeat = None;
+                this.add_date_row = None;
                 this.add_date_month = match this.add_date_month {
                     Some(_) => None,
                     None => Some(crate::calendar::month_start(this.add_draft.date.unwrap_or_else(Self::today))),
@@ -1220,7 +1227,7 @@ impl TodoView {
     fn render_add_date_rows(&self, strings: &'static Strings, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let draft = &self.add_draft;
-        let date = draft.date.unwrap_or_else(Self::today);
+        let date = self.add_range.as_ref().and_then(|range| range.date).or(draft.date).unwrap_or_else(Self::today);
         let has_time = draft.time.is_some();
         let open = self.add_date_row;
         let row = |i: u8, icon: IconName, label: String, set: bool| {
@@ -1236,13 +1243,15 @@ impl TodoView {
                 .child(div().flex_1().min_w_0().child(Label::new(label).size(LabelSize::Small).color(if set { Color::Accent } else { Color::Default }).truncate()))
                 .child(Icon::new(if open == Some(i) { IconName::ChevronDown } else { IconName::ChevronRight }).size(IconSize::XSmall).color(Color::Muted))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.add_custom_repeat = None;
                     this.add_date_row = if this.add_date_row == Some(i) { None } else { Some(i) };
                     cx.notify();
                 }))
         };
         let choice = |id: SharedString, label: String, selected: bool| {
             h_flex()
-                .id(id)
+                .id(id.clone())
+                .debug_selector(move || id.to_string())
                 .h(px(26.))
                 .px_2()
                 .gap_2()
@@ -1299,7 +1308,11 @@ impl TodoView {
         }
         rows = rows.child(row(2, IconName::Repeat, repeat_label, draft.repeat.is_some()));
         if open == Some(2) {
+            if let Some(rule) = &self.add_custom_repeat {
+                return rows.child(self.render_add_custom_repeat(rule, date, strings, cx)).into_any_element();
+            }
             let options = crate::due_picker::repeat_options(date, strings, i18n::locale(cx));
+            let custom_selected = draft.repeat.as_ref().is_some_and(|rule| !options.iter().any(|(preset, _, _)| preset == rule));
             rows = rows.child(
                 v_flex()
                     .child(choice("add-repeat-none".into(), strings.none_option.to_owned(), draft.repeat.is_none()).on_click(cx.listener(|this, _, _, cx| {
@@ -1316,10 +1329,150 @@ impl TodoView {
                             this.add_date_row = None;
                             cx.notify();
                         }))
-                    })),
+                    }))
+                    .child(div().py_1().child(Divider::horizontal()))
+                    .child(choice("add-repeat-custom".into(), strings.repeat_custom.to_owned(), custom_selected).on_click(cx.listener(move |this, _, _, cx| {
+                        let mut rule = crate::due_picker::custom_start(this.add_draft.repeat.clone(), date);
+                        // A plain weekly preset follows the due date's weekday. Show that day
+                        // explicitly when editing it so the selection is never ambiguous.
+                        if rule.frequency == fern_core::Frequency::Weekly && rule.weekdays == 0 {
+                            rule.weekdays = 1 << date.weekday().num_days_from_monday();
+                        }
+                        this.add_custom_repeat = Some(rule);
+                        cx.notify();
+                    }))),
             );
         }
         rows.into_any_element()
+    }
+
+    /// Confirm the custom repeat draft without changing an explicitly picked first due date.
+    fn apply_add_custom_repeat(&mut self) {
+        if let Some(rule) = self.add_custom_repeat.take() {
+            self.add_draft.repeat = Some(rule);
+            let date = self.add_range.as_ref().and_then(|range| range.date).unwrap_or_else(Self::today);
+            self.add_draft.date.get_or_insert(date);
+            self.add_date_row = None;
+        }
+    }
+
+    /// The add field's custom recurrence controls. Use the same units, interval limit and
+    /// weekday bit order as the full task editor; the existing RRULE is saved on confirmation.
+    fn render_add_custom_repeat(
+        &self,
+        rule: &fern_core::Recurrence,
+        date: NaiveDate,
+        strings: &'static Strings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use fern_core::{Frequency, Recurrence};
+
+        let theme = cx.theme().clone();
+        let units = h_flex().gap_1().children(crate::due_picker::UNITS.into_iter().enumerate().map(|(i, frequency)| {
+            let selected = rule.frequency == frequency;
+            div()
+                .id(SharedString::from(format!("add-repeat-unit-{i}")))
+                .debug_selector(move || format!("add-repeat-unit-{i}"))
+                .flex_1()
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .when(selected, |el| el.bg(theme.colors().element_selected))
+                .hover(|s| s.bg(theme.colors().element_hover))
+                .child(Label::new(strings.repeat_units[i]).size(LabelSize::XSmall))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(rule) = this.add_custom_repeat.as_mut() {
+                        if rule.frequency != frequency {
+                            *rule = Recurrence::new(frequency, rule.interval);
+                            if frequency == Frequency::Weekly {
+                                rule.weekdays = 1 << date.weekday().num_days_from_monday();
+                            }
+                        }
+                    }
+                    cx.notify();
+                }))
+        }));
+        let weekdays = h_flex().justify_between().children((0..7u8).map(|i| {
+            let on = rule.weekdays & (1 << i) != 0;
+            div()
+                .id(SharedString::from(format!("add-repeat-day-{i}")))
+                .debug_selector(move || format!("add-repeat-day-{i}"))
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .when(on, |el| el.bg(theme.colors().accent))
+                .when(!on, |el| el.hover(|s| s.bg(theme.colors().element_hover)))
+                .child(Label::new(strings.weekdays_min[i as usize]).size(LabelSize::XSmall))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(rule) = this.add_custom_repeat.as_mut() {
+                        let toggled = rule.weekdays ^ (1 << i);
+                        // As in the habit editor, keep at least one selected weekday.
+                        if toggled != 0 {
+                            rule.weekdays = toggled;
+                        }
+                    }
+                    cx.notify();
+                }))
+        }));
+        let button = |id: &'static str, label: &'static str, primary: bool| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .flex_1()
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(primary, |el| el.bg(theme.colors().accent))
+                .when(!primary, |el| el.border_1().border_color(theme.colors().border))
+                .child(Label::new(label).size(LabelSize::Small))
+        };
+        v_flex()
+            .gap_2()
+            .p_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.colors().border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Label::new(strings.repeat_every).size(LabelSize::Small))
+                    .child(div().flex_1())
+                    .child(div().debug_selector(|| "add-repeat-fewer".to_owned()).child(IconButton::new("add-repeat-fewer", IconName::Minus).size(px(22.)).icon_size(IconSize::XSmall).on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(rule) = this.add_custom_repeat.as_mut() {
+                            rule.interval = rule.interval.saturating_sub(1).max(1);
+                        }
+                        cx.notify();
+                    }))))
+                    .child(div().min_w(px(20.)).flex().justify_center().child(Label::new(rule.interval.to_string())))
+                    .child(div().debug_selector(|| "add-repeat-more".to_owned()).child(IconButton::new("add-repeat-more", IconName::Plus).size(px(22.)).icon_size(IconSize::XSmall).on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(rule) = this.add_custom_repeat.as_mut() {
+                            rule.interval = rule.interval.saturating_add(1).min(99);
+                        }
+                        cx.notify();
+                    })))),
+            )
+            .child(units)
+            .when(rule.frequency == Frequency::Weekly, |el| el.child(weekdays))
+            .child(Label::new(crate::due_picker::repeat_label(rule, strings)).size(LabelSize::Small).color(Color::Muted).truncate())
+            .child(h_flex().gap_2()
+                .child(button("add-repeat-cancel", strings.cancel, false).on_click(cx.listener(|this, _, _, cx| {
+                    this.add_custom_repeat = None;
+                    cx.notify();
+                })))
+                .child(button("add-repeat-ok", strings.ok, true).on_click(cx.listener(|this, _, _, cx| {
+                    this.apply_add_custom_repeat();
+                    cx.notify();
+                }))))
+            .into_any_element()
     }
 
     /// The add field's date picker: the original's quick picks (today, tomorrow, next week, next
@@ -1336,6 +1489,8 @@ impl TodoView {
                     this.add_draft.time = None;
                     this.add_draft.reminders = None;
                     this.add_draft.repeat = None;
+                    this.add_custom_repeat = None;
+                    this.add_date_row = None;
                     this.add_date_month = None;
                 }
                 cx.notify();
@@ -1357,6 +1512,8 @@ impl TodoView {
                 .when(on, |el| el.bg(theme.colors().element_selected))
                 .child(Label::new(label).size(LabelSize::Small).color(if on { Color::Default } else { Color::Muted }))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.add_custom_repeat = None;
+                    this.add_date_row = None;
                     this.add_range = duration.then(|| {
                         let mut draft = crate::due_picker::DueDraft {
                             date: this.add_draft.date,
@@ -1436,6 +1593,7 @@ impl TodoView {
         let button = |id: &'static str, label: &'static str, primary: bool| {
             div()
                 .id(id)
+                .debug_selector(move || id.to_owned())
                 .flex_1()
                 .h(px(28.))
                 .flex()
@@ -1454,6 +1612,8 @@ impl TodoView {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.add_date_month = None;
                 this.add_range = None;
+                this.add_custom_repeat = None;
+                this.add_date_row = None;
                 cx.notify();
             }))
             .child(tabs)
@@ -1484,6 +1644,8 @@ impl TodoView {
                     .gap_2()
                     .child(button("add-date-clear", strings.clear, false).on_click(cx.listener(pick(None))))
                     .child(button("add-date-ok", strings.ok, true).on_click(cx.listener(|this, _, _, cx| {
+                        this.apply_add_custom_repeat();
+                        this.add_date_row = None;
                         this.add_date_month = None;
                         cx.notify();
                     }))),
@@ -1603,6 +1765,7 @@ impl TodoView {
         let button = |id: &'static str, label: &'static str, primary: bool| {
             div()
                 .id(id)
+                .debug_selector(move || id.to_owned())
                 .flex_1()
                 .h(px(28.))
                 .flex()
@@ -1621,6 +1784,8 @@ impl TodoView {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.add_date_month = None;
                 this.add_range = None;
+                this.add_custom_repeat = None;
+                this.add_date_row = None;
                 cx.notify();
             }))
             .child(tabs)
@@ -1652,11 +1817,15 @@ impl TodoView {
                         this.add_draft.end = None;
                         this.add_draft.reminders = None;
                         this.add_draft.repeat = None;
+                        this.add_custom_repeat = None;
+                        this.add_date_row = None;
                         this.add_range = None;
                         this.add_date_month = None;
                         cx.notify();
                     })))
                     .child(button("add-range-ok", strings.ok, true).on_click(cx.listener(|this, _, _, cx| {
+                        this.apply_add_custom_repeat();
+                        this.add_date_row = None;
                         if let Some(range) = this.add_range.take() {
                             this.add_draft.date = range.date;
                             this.add_draft.time = range.time;
@@ -3636,6 +3805,7 @@ impl TodoView {
             self.context_side = None;
             self.add_list_side = false;
             self.add_date_row = None;
+            self.add_custom_repeat = None;
             self.add_range = None;
             cx.notify();
             return true;
@@ -6060,6 +6230,90 @@ enum ListEntry {
 mod tests {
     use super::*;
     use gpui::{EntityInputHandler, Modifiers, TestAppContext, point};
+
+    #[gpui::test]
+    fn quick_add_custom_repeat_supports_intervals_and_selected_weekdays(cx: &mut TestAppContext) {
+        use fern_core::{Frequency, Recurrence};
+
+        let store = Rc::new(Store::open_in_memory().unwrap());
+        let monday = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        cx.update(|cx| {
+            theme::init(cx);
+            cx.set_global(i18n::CurrentLocale(i18n::Locale::En));
+            crate::keymap::load_default(&assets::Assets, cx).unwrap();
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = TodoView::new(store.clone(), window, cx);
+            view.add_draft.date = Some(monday);
+            view.add_date_month = Some(crate::calendar::month_start(monday));
+            view.add_date_row = Some(2);
+            view
+        });
+        cx.simulate_resize(gpui::size(px(1280.), px(900.)));
+        cx.run_until_parked();
+
+        macro_rules! click {
+            ($id:literal) => {{
+                let position = cx.debug_bounds($id).expect($id).center();
+                cx.simulate_mouse_move(position, None, Modifiers::default());
+                cx.simulate_click(position, Modifiers::default());
+                cx.run_until_parked();
+            }};
+        }
+
+        // Cancel must not replace the previous (unset) rule.
+        click!("add-repeat-custom");
+        click!("add-repeat-more");
+        click!("add-repeat-cancel");
+        cx.update(|_, cx| {
+            assert!(view.read(cx).add_draft.repeat.is_none());
+            assert!(view.read(cx).add_custom_repeat.is_none());
+        });
+
+        // Every other week, Monday and Wednesday. The first due date stays as picked.
+        click!("add-repeat-custom");
+        click!("add-repeat-more");
+        click!("add-repeat-day-2");
+        click!("add-repeat-ok");
+        let weekly = Recurrence { weekdays: 0b101, ..Recurrence::new(Frequency::Weekly, 2) };
+        let task = cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.add_draft.repeat.as_ref(), Some(&weekly));
+            assert!(view.add_custom_repeat.is_none());
+            view.add_task_as("Inspect equipment", &View::Inbox, &view.add_draft).unwrap()
+        });
+        let saved = store.task(task.id).unwrap().unwrap();
+        assert_eq!(saved.repeat.as_ref(), Some(&weekly));
+        assert_eq!(saved.due_date, Some(monday));
+        store.set_completed(task.id, true).unwrap();
+        assert_eq!(store.task(task.id).unwrap().unwrap().due_date, Some(monday + Duration::days(2)));
+        store.set_completed(task.id, true).unwrap();
+        assert_eq!(store.task(task.id).unwrap().unwrap().due_date, Some(monday + Duration::weeks(2)));
+
+        // Reopen the editor and choose every three days; the outer OK also confirms the draft.
+        cx.update(|_, cx| view.update(cx, |view, cx| {
+            view.add_draft.repeat = None;
+            view.add_date_row = Some(2);
+            cx.notify();
+        }));
+        cx.run_until_parked();
+        click!("add-repeat-custom");
+        click!("add-repeat-unit-0");
+        click!("add-repeat-more");
+        click!("add-repeat-more");
+        click!("add-date-ok");
+        let daily = Recurrence::new(Frequency::Daily, 3);
+        let task = cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.add_draft.repeat.as_ref(), Some(&daily));
+            assert!(view.add_custom_repeat.is_none());
+            assert!(view.add_date_month.is_none());
+            view.add_task_as("Check supplies", &View::Inbox, &view.add_draft).unwrap()
+        });
+        assert_eq!(store.task(task.id).unwrap().unwrap().repeat.as_ref(), Some(&daily));
+        store.set_completed(task.id, true).unwrap();
+        assert_eq!(store.task(task.id).unwrap().unwrap().due_date, Some(monday + Duration::days(3)));
+    }
 
     #[gpui::test]
     fn long_quick_add_keeps_the_caret_inside_both_input_layouts(cx: &mut TestAppContext) {
