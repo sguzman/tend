@@ -1250,7 +1250,8 @@ impl TodoView {
         };
         let choice = |id: SharedString, label: String, selected: bool| {
             h_flex()
-                .id(id)
+                .id(id.clone())
+                .debug_selector(move || id.to_string())
                 .h(px(26.))
                 .px_2()
                 .gap_2()
@@ -1371,6 +1372,7 @@ impl TodoView {
             let selected = rule.frequency == frequency;
             div()
                 .id(SharedString::from(format!("add-repeat-unit-{i}")))
+                .debug_selector(move || format!("add-repeat-unit-{i}"))
                 .flex_1()
                 .h(px(26.))
                 .flex()
@@ -1397,6 +1399,7 @@ impl TodoView {
             let on = rule.weekdays & (1 << i) != 0;
             div()
                 .id(SharedString::from(format!("add-repeat-day-{i}")))
+                .debug_selector(move || format!("add-repeat-day-{i}"))
                 .size(px(26.))
                 .flex()
                 .items_center()
@@ -1420,6 +1423,7 @@ impl TodoView {
         let button = |id: &'static str, label: &'static str, primary: bool| {
             div()
                 .id(id)
+                .debug_selector(move || id.to_owned())
                 .flex_1()
                 .h(px(26.))
                 .flex()
@@ -1442,19 +1446,19 @@ impl TodoView {
                     .gap_2()
                     .child(Label::new(strings.repeat_every).size(LabelSize::Small))
                     .child(div().flex_1())
-                    .child(IconButton::new("add-repeat-fewer", IconName::Minus).size(px(22.)).icon_size(IconSize::XSmall).on_click(cx.listener(|this, _, _, cx| {
+                    .child(div().debug_selector(|| "add-repeat-fewer".to_owned()).child(IconButton::new("add-repeat-fewer", IconName::Minus).size(px(22.)).icon_size(IconSize::XSmall).on_click(cx.listener(|this, _, _, cx| {
                         if let Some(rule) = this.add_custom_repeat.as_mut() {
                             rule.interval = rule.interval.saturating_sub(1).max(1);
                         }
                         cx.notify();
-                    })))
+                    }))))
                     .child(div().min_w(px(20.)).flex().justify_center().child(Label::new(rule.interval.to_string())))
-                    .child(IconButton::new("add-repeat-more", IconName::Plus).size(px(22.)).icon_size(IconSize::XSmall).on_click(cx.listener(|this, _, _, cx| {
+                    .child(div().debug_selector(|| "add-repeat-more".to_owned()).child(IconButton::new("add-repeat-more", IconName::Plus).size(px(22.)).icon_size(IconSize::XSmall).on_click(cx.listener(|this, _, _, cx| {
                         if let Some(rule) = this.add_custom_repeat.as_mut() {
                             rule.interval = rule.interval.saturating_add(1).min(99);
                         }
                         cx.notify();
-                    }))),
+                    })))),
             )
             .child(units)
             .when(rule.frequency == Frequency::Weekly, |el| el.child(weekdays))
@@ -1589,6 +1593,7 @@ impl TodoView {
         let button = |id: &'static str, label: &'static str, primary: bool| {
             div()
                 .id(id)
+                .debug_selector(move || id.to_owned())
                 .flex_1()
                 .h(px(28.))
                 .flex()
@@ -1760,6 +1765,7 @@ impl TodoView {
         let button = |id: &'static str, label: &'static str, primary: bool| {
             div()
                 .id(id)
+                .debug_selector(move || id.to_owned())
                 .flex_1()
                 .h(px(28.))
                 .flex()
